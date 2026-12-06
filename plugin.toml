@@ -1,0 +1,13 @@
+# vanish — Independent Rust/WASM visibility plugin for BeichenMC (`/vanish`). Listed so the server advertises the command in the `commands` packet.
+# Config: plugins/vanish/config.yml (the old `[vanish]` section of server.toml); missing keys use the deployed values.
+# The vanished set: plugins/vanish/vanished.txt (one UUID per line; the old `vanished.txt` under the server root).
+commands = ["vanish", "v", "sv", "supervanish"]
+
+# `MH-029`: hide staff vanish commands from default players' command graph.
+command-permission-op = 2
+
+[command-permissions]
+"vanish" = "sv.use"
+"v" = "sv.use"
+"sv" = "sv.use"
+"supervanish" = "sv.use"

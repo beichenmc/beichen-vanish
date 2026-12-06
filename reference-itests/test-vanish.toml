@@ -1,0 +1,21 @@
+name = "test-vanish"
+# The `vanish` guest alone (plugins/vanish/), staged the way `xtask serve` stages a slot's guests:
+# `plugin_vanish.rs` checks the packets a viewer gets when a player vanishes and reappears.
+plugins = ["vanish"]
+
+features = [
+    "worldgen",
+    "lighting",
+    "item_entities",
+    "menus",
+    "plugins",
+    # `ContainerOpenersCounter.scheduleRecheck` (a block scheduled tick) drives the five-tick
+    # opener recount `a_vanished_openers_recount_keeps_the_narrowed_silent_audience` checks.
+    "scheduled_ticks",
+]
+
+[world]
+source = "generate"
+dimensions = ["minecraft:overworld"]
+seed = 20260930
+datapacks = []

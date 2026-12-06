@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "vanish"
+description = "Independent Rust/WASM visibility plugin for BeichenMC with SuperVanish-compatible commands, permissions, and config: /vanish, per-viewer hiding (entity and tab list), silent container opens, no damage, pickups or hunger while vanished."
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.62"
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
