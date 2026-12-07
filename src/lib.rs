@@ -362,8 +362,9 @@ impl Guest for Vanish {
         events::register(EventKind::PlayerPickupArrow, Priority::Normal, false);
         events::register(EventKind::FoodLevelChange, Priority::Normal, false);
         events::register(EventKind::ContainerOpen, Priority::Normal, false);
-        // `MH-068`: prevent vanished staff from leaking their name in public chat.
-        events::register(EventKind::AsyncChat, Priority::Normal, false);
+        // `MH-068`: prevent vanished staff from leaking their name in public, team, or spectator
+        // chat — runs at `Low` so it cancels before `Normal` game-mode chat listeners.
+        events::register(EventKind::AsyncChat, Priority::Low, false);
         let config = match storage::read_config(CONFIG_FILE) {
             Some(text) => serde_yaml::from_str::<Config>(&text).unwrap_or_else(|e| {
                 log::log(log::Level::Warn, &format!("vanish: {CONFIG_FILE} unreadable ({e}), using the defaults"));
