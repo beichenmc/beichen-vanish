@@ -210,16 +210,32 @@ fn load_set() -> BTreeSet<String> {
         .collect()
 }
 
+/// Performance gate: mute all runtime listeners whenever 0 players are vanished.
+/// Eliminates hot-path WASM crossings (e.g. per-tick `FoodLevelChange`, `EntityDamage`,
+/// `AsyncChat`) at 50+ players when no staff member is vanished.
+fn sync_vanish_listeners(any_vanished: bool) {
+    events::set_listening(EventKind::PlayerJoin, any_vanished);
+    events::set_listening(EventKind::PlayerQuit, any_vanished);
+    events::set_listening(EventKind::EntityDamage, any_vanished);
+    events::set_listening(EventKind::PickupItem, any_vanished);
+    events::set_listening(EventKind::PlayerPickupArrow, any_vanished);
+    events::set_listening(EventKind::FoodLevelChange, any_vanished);
+    events::set_listening(EventKind::ContainerOpen, any_vanished);
+    events::set_listening(EventKind::AsyncChat, any_vanished);
+}
+
 /// `/vanish` toggle for one online subject: the set, the persisted file, the pairings of every viewer
 /// without `sv.see`, then the announcements.
 fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanished: bool) {
-    with_state(|s| {
+    let any_vanished = with_state(|s| {
         if vanished {
             s.vanished.insert(subject_uuid.to_string());
         } else {
             s.vanished.remove(subject_uuid);
         }
+        !s.vanished.is_empty()
     });
+    sync_vanish_listeners(any_vanished);
     persist();
     player::set_hidden_by_default(subject_uuid, vanished);
     for viewer in server::online_players() {
@@ -356,10 +372,12 @@ impl Guest for Vanish {
             None => Config::default(),
         };
         let set = load_set();
+        let any_vanished = !set.is_empty();
         for uuid in &set {
             player::set_hidden_by_default(uuid, true);
         }
         *STATE.lock() = Some(State { config, vanished: set });
+        sync_vanish_listeners(any_vanished);
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {
