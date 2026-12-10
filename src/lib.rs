@@ -19,7 +19,7 @@
 
 mod bindings;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -92,6 +92,11 @@ struct State {
     config: Config,
     /// Vanished players, by UUID (hyphenated, lowercase), online or not.
     vanished: BTreeSet<String>,
+    /// Subset of `vanished` currently online (hyphenated, lowercase UUIDs).
+    online_vanished: HashSet<String>,
+    /// Cached food level per online vanished player (avoids `player::online_players()` on every
+    /// `FoodLevelChange` event).
+    vanished_food: HashMap<String, i32>,
 }
 
 /// Never held across a host call: a host call can re-enter the guest (a quit fires events), and this
@@ -100,7 +105,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE.lock();
-    let state = guard.get_or_insert_with(|| State { config: Config::default(), vanished: BTreeSet::new() });
+    let state = guard.get_or_insert_with(|| State {
+        config: Config::default(),
+        vanished: BTreeSet::new(),
+        online_vanished: HashSet::new(),
+        vanished_food: HashMap::new(),
+    });
     f(state)
 }
 
@@ -108,9 +118,12 @@ fn is_vanished_uuid(uuid: &str) -> bool {
     with_state(|s| s.vanished.contains(uuid))
 }
 
-/// Whether the player named or identified by `id` is vanished.
-fn is_vanished_player(id: &str) -> bool {
-    server::get_player_info(id).is_some_and(|p| is_vanished_uuid(&p.uuid))
+fn seed_vanished_food(uuid: &str) {
+    if let Some(snap) = player::online_players().into_iter().find(|p| p.player == uuid) {
+        with_state(|s| {
+            s.vanished_food.insert(uuid.to_string(), snap.food_level);
+        });
+    }
 }
 
 /// `sv.see`: may this viewer see vanished players.
@@ -210,32 +223,40 @@ fn load_set() -> BTreeSet<String> {
         .collect()
 }
 
-/// Performance gate: mute all runtime listeners whenever 0 players are vanished.
-/// Eliminates hot-path WASM crossings (e.g. per-tick `FoodLevelChange`, `EntityDamage`,
-/// `AsyncChat`) at 50+ players when no staff member is vanished.
-fn sync_vanish_listeners(any_vanished: bool) {
+/// Performance gate:
+/// - Keep `PlayerJoin` listening whenever `vanished` is non-empty so vanished staff re-hide on join.
+/// - Mute `PlayerQuit` and all 6 hot gameplay events (`EntityDamage`, `PickupItem`,
+///   `PlayerPickupArrow`, `FoodLevelChange`, `ContainerOpen`, `AsyncChat`) whenever 0 vanished
+///   players are currently online (`online_vanished.is_empty()`).
+fn sync_vanish_listeners(any_vanished: bool, any_online_vanished: bool) {
     events::set_listening(EventKind::PlayerJoin, any_vanished);
-    events::set_listening(EventKind::PlayerQuit, any_vanished);
-    events::set_listening(EventKind::EntityDamage, any_vanished);
-    events::set_listening(EventKind::PickupItem, any_vanished);
-    events::set_listening(EventKind::PlayerPickupArrow, any_vanished);
-    events::set_listening(EventKind::FoodLevelChange, any_vanished);
-    events::set_listening(EventKind::ContainerOpen, any_vanished);
-    events::set_listening(EventKind::AsyncChat, any_vanished);
+    events::set_listening(EventKind::PlayerQuit, any_online_vanished);
+    events::set_listening(EventKind::EntityDamage, any_online_vanished);
+    events::set_listening(EventKind::PickupItem, any_online_vanished);
+    events::set_listening(EventKind::PlayerPickupArrow, any_online_vanished);
+    events::set_listening(EventKind::FoodLevelChange, any_online_vanished);
+    events::set_listening(EventKind::ContainerOpen, any_online_vanished);
+    events::set_listening(EventKind::AsyncChat, any_online_vanished);
 }
 
 /// `/vanish` toggle for one online subject: the set, the persisted file, the pairings of every viewer
 /// without `sv.see`, then the announcements.
 fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanished: bool) {
-    let any_vanished = with_state(|s| {
+    let (any_vanished, any_online_vanished) = with_state(|s| {
         if vanished {
             s.vanished.insert(subject_uuid.to_string());
+            s.online_vanished.insert(subject_uuid.to_string());
         } else {
             s.vanished.remove(subject_uuid);
+            s.online_vanished.remove(subject_uuid);
+            s.vanished_food.remove(subject_uuid);
         }
-        !s.vanished.is_empty()
+        (!s.vanished.is_empty(), !s.online_vanished.is_empty())
     });
-    sync_vanish_listeners(any_vanished);
+    if vanished {
+        seed_vanished_food(subject_uuid);
+    }
+    sync_vanish_listeners(any_vanished, any_online_vanished);
     persist();
     player::set_hidden_by_default(subject_uuid, vanished);
     for viewer in server::online_players() {
@@ -250,15 +271,29 @@ fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanish
 /// `PlayerJoin`. The host already kept every flagged player out of a newcomer's replay and tracking
 /// (`player.set-hidden-by-default`), so a newcomer with `sv.see` gets the vanished players back, and every
 /// `sv.see` viewer gets a vanished newcomer back.
-fn on_join(name: &str) {
-    let Some(joiner) = server::get_player_info(name) else { return };
+fn on_join(uuid: &str) {
+    let (joiner_vanished, any_online_vanished, any_vanished) = with_state(|s| {
+        let jv = s.vanished.contains(uuid);
+        if jv {
+            s.online_vanished.insert(uuid.to_string());
+        }
+        (jv, !s.online_vanished.is_empty(), !s.vanished.is_empty())
+    });
+    if !joiner_vanished && !any_online_vanished {
+        return;
+    }
+    if joiner_vanished {
+        sync_vanish_listeners(any_vanished, any_online_vanished);
+        seed_vanished_food(uuid);
+    }
+    let Some(joiner) = server::get_player_info(uuid) else { return };
     let online = server::online_players();
-    if can_see(name) {
+    if can_see(uuid) {
         for w in online.iter().filter(|w| w.uuid != joiner.uuid && is_vanished_uuid(&w.uuid)) {
-            set_hidden_from(name, w.eid, false);
+            set_hidden_from(uuid, w.eid, false);
         }
     }
-    if is_vanished_uuid(&joiner.uuid) {
+    if joiner_vanished {
         let line = real_session_line(&joiner.name, true);
         for v in online.into_iter().filter(|v| v.uuid != joiner.uuid && can_see(&v.name)) {
             set_hidden_from(&v.name, joiner.eid, false);
@@ -278,11 +313,17 @@ fn real_session_line(name: &str, joined: bool) -> Option<String> {
     })
 }
 
-fn on_quit(name: &str) {
-    let Some(leaver) = server::get_player_info(name) else { return };
-    if !is_vanished_uuid(&leaver.uuid) {
+fn on_quit(uuid: &str) {
+    let (was_online_vanished, any_vanished, any_online_vanished) = with_state(|s| {
+        let removed = s.online_vanished.remove(uuid);
+        s.vanished_food.remove(uuid);
+        (removed || s.vanished.contains(uuid), !s.vanished.is_empty(), !s.online_vanished.is_empty())
+    });
+    if !was_online_vanished {
         return;
     }
+    sync_vanish_listeners(any_vanished, any_online_vanished);
+    let Some(leaver) = server::get_player_info(uuid) else { return };
     let Some(line) = real_session_line(&leaver.name, false) else { return };
     for v in server::online_players().into_iter().filter(|v| v.uuid != leaver.uuid && can_see(&v.name)) {
         server::send_chat(&ChatTarget::Player(v.name), &line);
@@ -338,7 +379,7 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
 
 /// `ContainerOpen`: a vanished opener's open is silent, and only `sv.see` viewers get its audience.
 fn narrow_container_open(e: &mut ContainerOpenEvent) {
-    if !is_vanished_player(&e.opener) {
+    if !is_vanished_uuid(&e.opener) {
         return;
     }
     e.viewers.retain(|v| can_see(v));
@@ -346,9 +387,18 @@ fn narrow_container_open(e: &mut ContainerOpenEvent) {
 }
 
 /// Food: a vanished player's food never drops (eating still raises the level).
-/// `true` when `proposed` is a drop from the player's current level.
+/// `true` when `proposed` is a drop from the cached food level (zero WIT calls).
 fn is_food_drop(player_id: &str, proposed: i32) -> bool {
-    player::online_players().into_iter().find(|p| p.player == player_id).is_some_and(|p| proposed < p.food_level)
+    let clamped = proposed.clamp(0, 20);
+    with_state(|s| {
+        let current = s.vanished_food.get(player_id).copied().unwrap_or(20);
+        if clamped < current {
+            true
+        } else {
+            s.vanished_food.insert(player_id.to_string(), clamped);
+            false
+        }
+    })
 }
 
 struct Vanish;
@@ -377,8 +427,24 @@ impl Guest for Vanish {
         for uuid in &set {
             player::set_hidden_by_default(uuid, true);
         }
-        *STATE.lock() = Some(State { config, vanished: set });
-        sync_vanish_listeners(any_vanished);
+        let mut online_vanished = HashSet::new();
+        let mut vanished_food = HashMap::new();
+        if any_vanished {
+            for snap in player::online_players() {
+                if set.contains(&snap.player) {
+                    vanished_food.insert(snap.player.clone(), snap.food_level);
+                    online_vanished.insert(snap.player);
+                }
+            }
+        }
+        let any_online_vanished = !online_vanished.is_empty();
+        *STATE.lock() = Some(State {
+            config,
+            vanished: set,
+            online_vanished,
+            vanished_food,
+        });
+        sync_vanish_listeners(any_vanished, any_online_vanished);
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {
@@ -394,26 +460,26 @@ impl Guest for Vanish {
             Event::EntityDamage(mut e) => {
                 if let EntityRef::Player(pid) = &e.victim {
                     // `/kill` is not an EntityDamageEvent in Bukkit, so `generic_kill` still lands.
-                    if e.cause != "minecraft:generic_kill" && is_vanished_player(pid) {
+                    if e.cause != "minecraft:generic_kill" && is_vanished_uuid(pid) {
                         e.cancelled = true;
                     }
                 }
                 Event::EntityDamage(e)
             }
             Event::PickupItem(mut e) => {
-                if is_vanished_player(&e.player) {
+                if is_vanished_uuid(&e.player) {
                     e.cancelled = true;
                 }
                 Event::PickupItem(e)
             }
             Event::PlayerPickupArrow(mut e) => {
-                if is_vanished_player(&e.player) {
+                if is_vanished_uuid(&e.player) {
                     e.cancelled = true;
                 }
                 Event::PlayerPickupArrow(e)
             }
             Event::FoodLevelChange(mut e) => {
-                if is_vanished_player(&e.player) && is_food_drop(&e.player, e.level) {
+                if is_vanished_uuid(&e.player) && is_food_drop(&e.player, e.level) {
                     e.cancelled = true;
                 }
                 Event::FoodLevelChange(e)
@@ -424,7 +490,7 @@ impl Guest for Vanish {
             }
             Event::AsyncChat(mut e) => {
                 // `MH-068`: keep vanished staff private by blocking accidental public chat.
-                if is_vanished_player(&e.player) {
+                if is_vanished_uuid(&e.player) {
                     e.cancelled = true;
                     server::send_chat(
                         &ChatTarget::Player(e.player.clone()),
