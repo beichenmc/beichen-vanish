@@ -27,7 +27,7 @@ use serde::Deserialize;
 use bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use bindings::beichenmc::plugin::events::{self, ContainerOpenEvent, EntityRef, Event, EventKind};
 use bindings::beichenmc::plugin::types::{ChatTarget, Priority};
-use bindings::beichenmc::plugin::{log, player, server, storage};
+use bindings::beichenmc::plugin::{log, player, scheduler, server, storage};
 use bindings::Guest;
 use beichen_plugin_fmt::legacy_to_json;
 
@@ -113,7 +113,12 @@ struct State {
     /// Cached food level per online vanished player (avoids `player::online_players()` on every
     /// `FoodLevelChange` event).
     vanished_food: HashMap<String, i32>,
+    /// One-shot deferred `sv.see` visibility checks (`task_id -> joiner_uuid`) so first-time
+    /// joins waiting on async permissions still reveal online vanished staff.
+    pending_see_checks: HashMap<u32, String>,
 }
+
+const JOIN_PERM_RETRY_TICKS: u32 = 10;
 
 /// Never held across a host call: a host call can re-enter the guest (a quit fires events), and this
 /// mutex is not reentrant.
@@ -126,6 +131,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
         vanished: BTreeSet::new(),
         online_vanished: HashSet::new(),
         vanished_food: HashMap::new(),
+        pending_see_checks: HashMap::new(),
     });
     f(state)
 }
@@ -335,6 +341,11 @@ fn on_join(uuid: &str) {
         for w in online.iter().filter(|w| !w.uuid.eq_ignore_ascii_case(&joiner.uuid) && is_vanished_uuid(&w.uuid)) {
             set_hidden_from(uuid, w.eid, false);
         }
+    } else if any_online_vanished {
+        let task_id = scheduler::run_task_later(JOIN_PERM_RETRY_TICKS);
+        with_state(|s| {
+            s.pending_see_checks.insert(task_id, uuid.to_string());
+        });
     }
     if joiner_vanished {
         let line = real_session_line(&joiner.name, true);
@@ -655,6 +666,7 @@ impl Guest for Vanish {
             vanished: set,
             online_vanished,
             vanished_food,
+            pending_see_checks: HashMap::new(),
         });
         sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
     }
@@ -730,9 +742,27 @@ impl Guest for Vanish {
         true
     }
 
-    fn on_task(_task: u32) {}
+    fn on_task(task: u32) {
+        let Some(uuid) = with_state(|s| s.pending_see_checks.remove(&task)) else {
+            return;
+        };
+        if server::get_player_info(&uuid).is_none() || !can_see(&uuid) {
+            return;
+        }
+        let online = server::online_players();
+        for w in online.iter().filter(|w| w.uuid != uuid && is_vanished_uuid(&w.uuid)) {
+            set_hidden_from(&uuid, w.eid, false);
+        }
+    }
 
-    fn on_disable() {}
+    fn on_disable() {
+        let tasks = with_state(|s| {
+            s.pending_see_checks.drain().map(|(id, _)| id).collect::<Vec<_>>()
+        });
+        for id in tasks {
+            scheduler::cancel_task(id);
+        }
+    }
 
     fn on_tab_complete(sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
         if !matches!(label.to_ascii_lowercase().as_str(), "vanish" | "v" | "sv" | "supervanish") {
