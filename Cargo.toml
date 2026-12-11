@@ -3,7 +3,7 @@
 [package]
 name = "vanish"
 description = "Independent Rust/WASM visibility plugin for BeichenMC with SuperVanish-compatible commands, permissions, and config: /vanish, per-viewer hiding (entity and tab list), silent container opens, no damage, pickups or hunger while vanished."
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 publish = false
