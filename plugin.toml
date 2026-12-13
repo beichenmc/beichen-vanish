@@ -1,13 +1,26 @@
-# vanish — Independent Rust/WASM visibility plugin for BeichenMC (`/vanish`). Listed so the server advertises the command in the `commands` packet.
+# vanish — Independent Rust/WASM visibility plugin for BeichenMC (`/vanish`, `/vanish-list`, `/vanish-show`). Listed so the server advertises the commands in the `commands` packet.
 # Config: plugins/vanish/config.yml (the old `[vanish]` section of server.toml); missing keys use the deployed values.
 # The vanished set: plugins/vanish/vanished.txt (one UUID per line; the old `vanished.txt` under the server root).
-commands = ["vanish", "v", "sv", "supervanish"]
+commands = ["vanish", "v", "sv", "supervanish", "vanish-list", "vanish-show"]
 
 # `MH-029`: hide staff vanish commands from default players' command graph.
 command-permission-op = 2
 
 [command-permissions]
-"vanish" = "sv.use"
-"v" = "sv.use"
-"sv" = "sv.use"
-"supervanish" = "sv.use"
+"vanish" = ["sv.use", "sv.others", "sv.list", "sv.see", "sv.reload"]
+"v" = ["sv.use", "sv.others", "sv.list", "sv.see", "sv.reload"]
+"sv" = ["sv.use", "sv.others", "sv.list", "sv.see", "sv.reload"]
+"supervanish" = ["sv.use", "sv.others", "sv.list", "sv.see", "sv.reload"]
+"vanish-list" = ["sv.list", "sv.see"]
+"vanish-show" = "sv.see"
+
+# Explicit permission defaults. An explicit deny in the permission backend
+# overrides these (and OP) in the guest; `sv.notoggle` is opt-in only, so
+# merely being an operator never protects a target from a staff toggle.
+[permissions]
+"sv.use" = "op"
+"sv.others" = "op"
+"sv.see" = "op"
+"sv.list" = "op"
+"sv.reload" = "op"
+"sv.notoggle" = "false"

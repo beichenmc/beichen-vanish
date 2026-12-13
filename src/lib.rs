@@ -1,4 +1,4 @@
-//! `vanish` — Independent Rust/WASM visibility plugin for BeichenMC (`/vanish`, `/v`, `/sv`, `/supervanish`).
+//! `vanish` — Independent Rust/WASM visibility plugin for BeichenMC (`/vanish`, `/v`, `/sv`, `/supervanish`, `/vanish-list`, `/vanish-show`).
 //!
 //! A vanished player is hidden from every viewer without `sv.see` (the entity and the tab-list
 //! entry, `player.hide-entity` + `player.hide-tab-entry`). Its container opens are silent: the
@@ -11,8 +11,10 @@
 //! Compatible permissions: `sv.see`, `sv.use`, `sv.others`, `sv.notoggle`.
 //!
 //! Permissions: `has-permission` answers an explicit permission verdict, else ops hold the node
-//! (`default: op`). `sv.notoggle` is read the same way, but an operator target is not refused
-//! without an explicit verdict the guest can see.
+//! (`default: op`); an explicit deny (`explicit-permission == false`) always wins over grants
+//! and OP. `sv.notoggle` defaults to `false` in the manifest, so only an explicit grant
+//! protects a target — including an operator target. `/vanish show` / `/vanish-show` toggles
+//! whether the sender (with `sv.see`) currently sees vanished players, session-scoped.
 //!
 //! Config: `plugins/vanish/config.yml` (the old `[vanish]` section of `server.toml`). The vanished
 //! set: `plugins/vanish/vanished.txt`, one UUID per line (copy the old file from the server root).
@@ -84,8 +86,8 @@ impl Default for Config {
         Self {
             fake_quit: "&e%p% left the game".into(),
             fake_join: "&e%p% joined the game".into(),
-            admin_vanish: "&a[SV] %p% vanished.".into(),
-            admin_reappear: "&a[SV] %p% reappeared.".into(),
+            admin_vanish: "&a[Vanish] %p% vanished.".into(),
+            admin_reappear: "&a[Vanish] %p% reappeared.".into(),
             on_vanish: "&aYou are now invisible!".into(),
             on_reappear: "&aYou are no longer invisible!".into(),
             broadcast_fake_quit: true,
@@ -96,8 +98,8 @@ impl Default for Config {
             show_other: "&aPlayer &e%p%&a is now visible!".into(),
             prevent_chat: true,
             chat_blocked_message: "&cYou cannot send public chat while vanished. Use /sc for staff chat.".into(),
-            admin_silent_join: "&a[SV] %p% entró en silencio.".into(),
-            admin_silent_quit: "&a[SV] %p% salió en silencio.".into(),
+            admin_silent_join: "&a[Vanish] %p% joined silently.".into(),
+            admin_silent_quit: "&a[Vanish] %p% left silently.".into(),
             already_vanished: "&eYou are already invisible!".into(),
             not_vanished: "&eYou are not invisible!".into(),
         }
@@ -116,6 +118,11 @@ struct State {
     /// One-shot deferred `sv.see` visibility checks (`task_id -> joiner_uuid`) so first-time
     /// joins waiting on async permissions still reveal online vanished staff.
     pending_see_checks: HashMap<u32, String>,
+    /// Per-viewer `/vanish-show` overrides by lowercase UUID. Only `false`
+    /// is stored (a viewer with `sv.see` hiding vanished players from
+    /// themselves); removing the entry restores permission-based sight.
+    /// Session-scoped: dropped on quit.
+    see_override: HashMap<String, bool>,
 }
 
 const JOIN_PERM_RETRY_TICKS: u32 = 10;
@@ -132,6 +139,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
         online_vanished: HashSet::new(),
         vanished_food: HashMap::new(),
         pending_see_checks: HashMap::new(),
+        see_override: HashMap::new(),
     });
     f(state)
 }
@@ -157,9 +165,76 @@ fn seed_vanished_food(uuid: &str) {
     }
 }
 
-/// `sv.see`: may this viewer see vanished players.
+/// Permission verdict with explicit-deny precedence: an explicit `false`
+/// from the permission backend wins over grants, defaults and OP.
+fn perm_granted(viewer: &str, node: &str) -> bool {
+    granted(player::explicit_permission(viewer, node), player::has_permission(viewer, node))
+}
+
+/// Pure explicit-deny precedence over a tri-state verdict + boolean answer.
+fn granted(explicit: Option<bool>, has: bool) -> bool {
+    explicit != Some(false) && has
+}
+
+/// Pure effective sight: a stored `false` override hides vanished players
+/// from the viewer; sight otherwise follows the (explicit-deny aware)
+/// `sv.see` verdict, so revoking the permission mid-session takes effect.
+fn effective_see(perm: bool, override_: Option<bool>) -> bool {
+    perm && override_ != Some(false)
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Look up a viewer's `/vanish-show` override without triggering host calls when
+/// the map is empty or when `viewer` is already a UUID (hit or miss). Only a
+/// player-name lookup against a non-empty override map calls `resolve_name_to_uuid`.
+fn lookup_see_override(
+    overrides: &HashMap<String, bool>,
+    viewer: &str,
+    resolve_name_to_uuid: impl FnOnce(&str) -> Option<String>,
+) -> Option<bool> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let key = normalize_uuid(viewer);
+    if let Some(&v) = overrides.get(&key) {
+        return Some(v);
+    }
+    if is_uuid(&key) {
+        return None;
+    }
+    let uuid = resolve_name_to_uuid(viewer)?;
+    overrides.get(&normalize_uuid(&uuid)).copied()
+}
+
+fn see_override_for(viewer: &str) -> Option<bool> {
+    let (ans, needed_lookup) = with_state(|s| {
+        let mut needed_lookup = false;
+        let ans = lookup_see_override(&s.see_override, viewer, |_| {
+            needed_lookup = true;
+            None
+        });
+        (ans, needed_lookup)
+    });
+    if !needed_lookup {
+        return ans;
+    }
+    let uuid = server::get_player_info(viewer).map(|p| normalize_uuid(&p.uuid))?;
+    with_state(|s| s.see_override.get(&uuid).copied())
+}
+
+/// `sv.see`: may this viewer see vanished players (honoring `/vanish-show`).
 fn can_see(viewer: &str) -> bool {
-    player::has_permission(viewer, "sv.see")
+    effective_see(perm_granted(viewer, "sv.see"), see_override_for(viewer))
 }
 
 /// Hide one online subject from one viewer (the entity and the tab-list entry), or undo it.
@@ -229,7 +304,7 @@ fn announce(subject_name: &str, vanished: bool) {
         if other.name == subject_name {
             continue;
         }
-        let line = if cfg.announce_to_admins && can_see(&other.name) { &admin_text } else { &fake_text };
+        let line = if cfg.announce_to_admins && can_see(&other.uuid) { &admin_text } else { &fake_text };
         if let Some(text) = line {
             server::send_chat(&ChatTarget::Player(other.name.clone()), text);
         }
@@ -269,28 +344,58 @@ fn load_config() -> Config {
     }
 }
 
-/// Performance gate:
-/// - Keep `PlayerJoin` listening whenever `vanished` is non-empty so vanished staff re-hide on join.
-/// - Mute `PlayerQuit` and all 6 hot gameplay events (`EntityDamage`, `PickupItem`,
-///   `PlayerPickupArrow`, `FoodLevelChange`, `ContainerOpen`, `AsyncChat`) whenever 0 vanished
-///   players are currently online (`online_vanished.is_empty()`).
-/// - Also mute `AsyncChat` when `prevent_chat` is disabled in config.
-fn sync_vanish_listeners(any_vanished: bool, any_online_vanished: bool, prevent_chat: bool) {
-    events::set_listening(EventKind::PlayerJoin, any_vanished);
-    events::set_listening(EventKind::PlayerQuit, any_online_vanished);
-    events::set_listening(EventKind::EntityDamage, any_online_vanished);
-    events::set_listening(EventKind::PickupItem, any_online_vanished);
-    events::set_listening(EventKind::PlayerPickupArrow, any_online_vanished);
-    events::set_listening(EventKind::FoodLevelChange, any_online_vanished);
-    events::set_listening(EventKind::ContainerOpen, any_online_vanished);
-    events::set_listening(EventKind::AsyncChat, any_online_vanished && prevent_chat);
+#[derive(Debug, PartialEq, Eq)]
+struct ListenerMask {
+    join: bool,
+    quit: bool,
+    gameplay: bool,
+    chat: bool,
+}
+
+/// Pure listener-activation policy:
+/// - `PlayerJoin` stays enabled whenever `vanished` is non-empty so vanished staff re-hide on join.
+/// - `PlayerQuit` stays enabled whenever any vanished player is online OR any viewer holds a
+///   session-scoped `/vanish-show` override (`!see_override.is_empty()`), so overrides always
+///   clear on disconnect even when 0 vanished players are online.
+/// - The 5 gameplay events stay muted while 0 vanished players are online.
+/// - `AsyncChat` stays enabled only while at least one vanished player is online and `prevent_chat`
+///   is enabled.
+fn compute_listeners(
+    any_vanished: bool,
+    any_online_vanished: bool,
+    any_see_override: bool,
+    prevent_chat: bool,
+) -> ListenerMask {
+    ListenerMask {
+        join: any_vanished,
+        quit: any_online_vanished || any_see_override,
+        gameplay: any_online_vanished,
+        chat: any_online_vanished && prevent_chat,
+    }
+}
+
+fn sync_vanish_listeners(
+    any_vanished: bool,
+    any_online_vanished: bool,
+    any_see_override: bool,
+    prevent_chat: bool,
+) {
+    let mask = compute_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
+    events::set_listening(EventKind::PlayerJoin, mask.join);
+    events::set_listening(EventKind::PlayerQuit, mask.quit);
+    events::set_listening(EventKind::EntityDamage, mask.gameplay);
+    events::set_listening(EventKind::PickupItem, mask.gameplay);
+    events::set_listening(EventKind::PlayerPickupArrow, mask.gameplay);
+    events::set_listening(EventKind::FoodLevelChange, mask.gameplay);
+    events::set_listening(EventKind::ContainerOpen, mask.gameplay);
+    events::set_listening(EventKind::AsyncChat, mask.chat);
 }
 
 /// `/vanish` toggle for one online subject: the set, the persisted file, the pairings of every viewer
 /// without `sv.see`, then the announcements.
 fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanished: bool) {
     let key = normalize_uuid(subject_uuid);
-    let (any_vanished, any_online_vanished, prevent_chat) = with_state(|s| {
+    let (any_vanished, any_online_vanished, any_see_override, prevent_chat) = with_state(|s| {
         if vanished {
             s.vanished.insert(key.clone());
             s.online_vanished.insert(key.clone());
@@ -299,17 +404,22 @@ fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanish
             s.online_vanished.remove(&key);
             s.vanished_food.remove(&key);
         }
-        (!s.vanished.is_empty(), !s.online_vanished.is_empty(), s.config.prevent_chat)
+        (
+            !s.vanished.is_empty(),
+            !s.online_vanished.is_empty(),
+            !s.see_override.is_empty(),
+            s.config.prevent_chat,
+        )
     });
     if vanished {
         seed_vanished_food(&key);
     }
-    sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
+    sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
     persist();
     player::set_hidden_by_default(subject_uuid, vanished);
     for viewer in server::online_players() {
-        if !viewer.uuid.eq_ignore_ascii_case(&key) && !can_see(&viewer.name) {
-            set_hidden_from(&viewer.name, subject_eid, vanished);
+        if !viewer.uuid.eq_ignore_ascii_case(&key) && !can_see(&viewer.uuid) {
+            set_hidden_from(&viewer.uuid, subject_eid, vanished);
         }
     }
     announce(subject_name, vanished);
@@ -321,18 +431,24 @@ fn set_vanished(subject_uuid: &str, subject_name: &str, subject_eid: i32, vanish
 /// `sv.see` viewer gets a vanished newcomer back.
 fn on_join(uuid: &str) {
     let key = normalize_uuid(uuid);
-    let (joiner_vanished, any_online_vanished, any_vanished, prevent_chat) = with_state(|s| {
+    let (joiner_vanished, any_online_vanished, any_vanished, any_see_override, prevent_chat) = with_state(|s| {
         let jv = s.vanished.contains(&key);
         if jv {
             s.online_vanished.insert(key.clone());
         }
-        (jv, !s.online_vanished.is_empty(), !s.vanished.is_empty(), s.config.prevent_chat)
+        (
+            jv,
+            !s.online_vanished.is_empty(),
+            !s.vanished.is_empty(),
+            !s.see_override.is_empty(),
+            s.config.prevent_chat,
+        )
     });
     if !joiner_vanished && !any_online_vanished {
         return;
     }
     if joiner_vanished {
-        sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
+        sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
         seed_vanished_food(&key);
     }
     let Some(joiner) = server::get_player_info(uuid) else { return };
@@ -349,8 +465,8 @@ fn on_join(uuid: &str) {
     }
     if joiner_vanished {
         let line = real_session_line(&joiner.name, true);
-        for v in online.into_iter().filter(|v| !v.uuid.eq_ignore_ascii_case(&joiner.uuid) && can_see(&v.name)) {
-            set_hidden_from(&v.name, joiner.eid, false);
+        for v in online.into_iter().filter(|v| !v.uuid.eq_ignore_ascii_case(&joiner.uuid) && can_see(&v.uuid)) {
+            set_hidden_from(&v.uuid, joiner.eid, false);
             if let Some(text) = &line {
                 server::send_chat(&ChatTarget::Player(v.name), text);
             }
@@ -379,25 +495,31 @@ fn real_session_line(name: &str, joined: bool) -> Option<String> {
 
 fn on_quit(uuid: &str) {
     let key = normalize_uuid(uuid);
-    let (was_online_vanished, any_vanished, any_online_vanished, prevent_chat) = with_state(|s| {
-        let removed = s.online_vanished.remove(&key);
-        s.vanished_food.remove(&key);
-        (
-            removed || s.vanished.contains(&key),
-            !s.vanished.is_empty(),
-            !s.online_vanished.is_empty(),
-            s.config.prevent_chat,
-        )
-    });
+    let (was_online_vanished, removed_override, any_vanished, any_online_vanished, any_see_override, prevent_chat) =
+        with_state(|s| {
+            let removed_override = s.see_override.remove(&key).is_some();
+            let removed = s.online_vanished.remove(&key);
+            s.vanished_food.remove(&key);
+            (
+                removed || s.vanished.contains(&key),
+                removed_override,
+                !s.vanished.is_empty(),
+                !s.online_vanished.is_empty(),
+                !s.see_override.is_empty(),
+                s.config.prevent_chat,
+            )
+        });
+    if was_online_vanished || removed_override {
+        sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
+    }
     if !was_online_vanished {
         return;
     }
-    sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
     let Some(leaver) = server::get_player_info(uuid) else { return };
     let Some(line) = real_session_line(&leaver.name, false) else { return };
     for v in server::online_players()
         .into_iter()
-        .filter(|v| !v.uuid.eq_ignore_ascii_case(&leaver.uuid) && can_see(&v.name))
+        .filter(|v| !v.uuid.eq_ignore_ascii_case(&leaver.uuid) && can_see(&v.uuid))
     {
         server::send_chat(&ChatTarget::Player(v.name), &line);
     }
@@ -411,6 +533,9 @@ enum CommandAction<'a> {
     SetOther(&'a str, bool),
     List,
     Reload,
+    /// `/vanish show [on|off]` / `/vanish-show [on|off]`: toggle whether the
+    /// sender sees vanished players (`None` in the bool = toggle).
+    See(Option<bool>),
 }
 
 fn parse_command<'a>(args: &'a [String]) -> CommandAction<'a> {
@@ -418,6 +543,13 @@ fn parse_command<'a>(args: &'a [String]) -> CommandAction<'a> {
         None => CommandAction::ToggleSelf,
         Some(arg) if arg.eq_ignore_ascii_case("list") => CommandAction::List,
         Some(arg) if arg.eq_ignore_ascii_case("reload") => CommandAction::Reload,
+        Some(arg) if arg.eq_ignore_ascii_case("show") => {
+            match args.get(1).map(String::as_str) {
+                Some(v) if v.eq_ignore_ascii_case("on") => CommandAction::See(Some(true)),
+                Some(v) if v.eq_ignore_ascii_case("off") => CommandAction::See(Some(false)),
+                _ => CommandAction::See(None),
+            }
+        }
         Some(arg) if arg.eq_ignore_ascii_case("on") => match args.get(1).map(String::as_str) {
             Some(target) => CommandAction::SetOther(target, true),
             None => CommandAction::SetSelf(true),
@@ -430,10 +562,82 @@ fn parse_command<'a>(args: &'a [String]) -> CommandAction<'a> {
     }
 }
 
+/// `/vanish list` and the standalone `/vanish-list` root (`sv.list` or `sv.see`).
+fn list_command(sender: &CommandSender) {
+    let reply = |text: &str| server::send_chat(&chat_target(sender), &plain(text));
+    let actor = match sender.kind {
+        SenderKind::Player => Some(sender.player.clone().unwrap_or_else(|| sender.name.clone())),
+        SenderKind::Console => None,
+    };
+    if let Some(actor_id) = actor.as_deref()
+        && !perm_granted(actor_id, "sv.list")
+        && !perm_granted(actor_id, "sv.see")
+    {
+        return reply(DENIED);
+    }
+    let mut names: Vec<String> = server::online_players()
+        .into_iter()
+        .filter(|p| is_vanished_uuid(&p.uuid))
+        .map(|p| p.name)
+        .collect();
+    names.sort_unstable_by_key(|n| n.to_ascii_lowercase());
+    if names.is_empty() {
+        reply("No players are currently vanished.");
+    } else {
+        reply(&format!("Vanished players ({}): {}", names.len(), names.join(", ")));
+    }
+}
+
+/// `/vanish show [on|off]` and the standalone `/vanish-show [on|off]` roots:
+/// toggle whether the sender sees vanished players (`sv.see` required; the
+/// override is session-scoped and never grants sight the permission denies).
+fn see_command(sender: &CommandSender, want: Option<bool>) {
+    let reply = |text: &str| server::send_chat(&chat_target(sender), &plain(text));
+    let actor_id = match sender.kind {
+        SenderKind::Player => sender.player.clone().unwrap_or_else(|| sender.name.clone()),
+        SenderKind::Console => return reply(NO_PLAYER),
+    };
+    if !perm_granted(&actor_id, "sv.see") {
+        return reply(DENIED);
+    }
+    let Some(info) = server::get_player_info(&actor_id) else {
+        return reply(NO_PLAYER);
+    };
+    let key = normalize_uuid(&info.uuid);
+    let current_override = with_state(|s| s.see_override.get(&key).copied());
+    let next = want.unwrap_or(!effective_see(true, current_override));
+    let (any_vanished, any_online_vanished, any_see_override, prevent_chat) = with_state(|s| {
+        if next {
+            s.see_override.remove(&key);
+        } else {
+            s.see_override.insert(key.clone(), false);
+        }
+        (
+            !s.vanished.is_empty(),
+            !s.online_vanished.is_empty(),
+            !s.see_override.is_empty(),
+            s.config.prevent_chat,
+        )
+    });
+    sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
+    for w in server::online_players()
+        .into_iter()
+        .filter(|w| !w.uuid.eq_ignore_ascii_case(&info.uuid) && is_vanished_uuid(&w.uuid))
+    {
+        set_hidden_from(&info.uuid, w.eid, !next);
+    }
+    reply(if next {
+        "You will now see vanished players."
+    } else {
+        "You will no longer see vanished players."
+    });
+}
+
 /// `/vanish`, `/v`, `/sv`, `/supervanish`:
 /// - `/vanish [on|off]` toggles or sets the sender (`sv.use`)
 /// - `/vanish [on|off] <player>` toggles or sets a named player (`sv.others`; target's `sv.notoggle` refuses)
 /// - `/vanish list` lists online vanished players (`sv.list` or `sv.see`)
+/// - `/vanish show [on|off]` toggles whether the sender sees vanished players (`sv.see`)
 /// - `/vanish reload` reloads `plugins/vanish/config.yml` (`sv.reload`)
 fn vanish_command(sender: &CommandSender, args: &[String]) {
     let actor = match sender.kind {
@@ -445,37 +649,28 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
 
     match action {
         CommandAction::List => {
-            if let Some(actor_id) = actor.as_deref()
-                && !player::has_permission(actor_id, "sv.list")
-                && !can_see(actor_id)
-            {
-                return reply(DENIED);
-            }
-            let mut names: Vec<String> = server::online_players()
-                .into_iter()
-                .filter(|p| is_vanished_uuid(&p.uuid))
-                .map(|p| p.name)
-                .collect();
-            names.sort_unstable_by_key(|n| n.to_ascii_lowercase());
-            if names.is_empty() {
-                reply("No players are currently vanished.");
-            } else {
-                reply(&format!("Vanished players ({}): {}", names.len(), names.join(", ")));
-            }
+            list_command(sender);
+            return;
+        }
+        CommandAction::See(want) => {
+            see_command(sender, want);
             return;
         }
         CommandAction::Reload => {
-            if let Some(actor_id) = actor.as_deref()
-                && !player::has_permission(actor_id, "sv.reload")
-            {
+            if let Some(actor_id) = actor.as_deref() && !perm_granted(actor_id, "sv.reload") {
                 return reply(DENIED);
             }
             let cfg = load_config();
-            let (any_vanished, any_online_vanished, prevent_chat) = with_state(|s| {
+            let (any_vanished, any_online_vanished, any_see_override, prevent_chat) = with_state(|s| {
                 s.config = cfg;
-                (!s.vanished.is_empty(), !s.online_vanished.is_empty(), s.config.prevent_chat)
+                (
+                    !s.vanished.is_empty(),
+                    !s.online_vanished.is_empty(),
+                    !s.see_override.is_empty(),
+                    s.config.prevent_chat,
+                )
             });
-            sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
+            sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
             reply("Vanish configuration reloaded.");
             return;
         }
@@ -487,7 +682,7 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
         CommandAction::ToggleOther(t) => (Some(t), None),
         CommandAction::SetSelf(want) => (None, Some(want)),
         CommandAction::SetOther(t, want) => (Some(t), Some(want)),
-        CommandAction::List | CommandAction::Reload => unreachable!(),
+        CommandAction::List | CommandAction::Reload | CommandAction::See(_) => unreachable!(),
     };
 
     // `MH-022`: check permission BEFORE looking up any target player so an unprivileged
@@ -500,7 +695,7 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
         } else {
             "sv.others"
         };
-        if !player::has_permission(actor_id, needed) {
+        if !perm_granted(actor_id, needed) {
             return reply(DENIED);
         }
     }
@@ -518,10 +713,20 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
     let self_target = actor
         .as_deref()
         .is_some_and(|a| a.eq_ignore_ascii_case(&subject.name) || a.eq_ignore_ascii_case(&subject.uuid));
-    if actor.is_some() && !self_target && !subject.op && player::has_permission(&subject.name, "sv.notoggle") {
+    let was_vanished = is_vanished_uuid(&subject.uuid);
+    let sender_has_see = actor.is_none()
+        || self_target
+        || !was_vanished
+        || actor.as_deref().is_some_and(|a| perm_granted(a, "sv.see"));
+    if hides_vanished_target(actor.is_none(), self_target, was_vanished, sender_has_see) {
+        return reply(NOT_ONLINE);
+    }
+    // An explicit `sv.notoggle` grant protects the target even when the
+    // target is an operator; OP alone grants no such protection (the node
+    // defaults to `false` in the manifest).
+    if actor.is_some() && !self_target && perm_granted(&subject.uuid, "sv.notoggle") {
         return reply(&format!("You're not allowed to change {}'s visibility!", subject.name));
     }
-    let was_vanished = is_vanished_uuid(&subject.uuid);
     let next_vanished = desired_state.unwrap_or(!was_vanished);
     if next_vanished == was_vanished {
         if self_target {
@@ -548,6 +753,13 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
     }
 }
 
+/// Whether `/vanish <target>` must treat a vanished non-self target as offline
+/// so a sender with `sv.others` alone (without `sv.see`) cannot probe or act on
+/// a vanished player's online presence.
+fn hides_vanished_target(is_console: bool, self_target: bool, target_vanished: bool, sender_has_see: bool) -> bool {
+    !is_console && !self_target && target_vanished && !sender_has_see
+}
+
 /// Pure tab-completion candidate builder. Never includes vanished players unless `can_see_vanished`.
 fn build_tab_completions(
     args: &[String],
@@ -556,6 +768,7 @@ fn build_tab_completions(
     can_list: bool,
     can_reload: bool,
     can_see_vanished: bool,
+    can_show: bool,
     online: &[(String, bool)], // (player_name, is_vanished)
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -568,6 +781,9 @@ fn build_tab_completions(
                         out.push(sub.to_string());
                     }
                 }
+            }
+            if can_show && "show".starts_with(&typed) {
+                out.push("show".to_string());
             }
             if can_list && "list".starts_with(&typed) {
                 out.push("list".to_string());
@@ -584,7 +800,14 @@ fn build_tab_completions(
             }
         }
         2 => {
-            if can_others
+            if can_show && args[0].eq_ignore_ascii_case("show") {
+                let typed = args[1].to_ascii_lowercase();
+                for sub in ["on", "off"] {
+                    if sub.starts_with(&typed) {
+                        out.push(sub.to_string());
+                    }
+                }
+            } else if can_others
                 && (args[0].eq_ignore_ascii_case("on") || args[0].eq_ignore_ascii_case("off"))
             {
                 let typed = args[1].to_ascii_lowercase();
@@ -667,8 +890,9 @@ impl Guest for Vanish {
             online_vanished,
             vanished_food,
             pending_see_checks: HashMap::new(),
+            see_override: HashMap::new(),
         });
-        sync_vanish_listeners(any_vanished, any_online_vanished, prevent_chat);
+        sync_vanish_listeners(any_vanished, any_online_vanished, false, prevent_chat);
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {
@@ -735,11 +959,26 @@ impl Guest for Vanish {
     }
 
     fn on_command(sender: CommandSender, name: String, args: Vec<String>) -> bool {
-        if !matches!(name.as_str(), "vanish" | "v" | "sv" | "supervanish") {
-            return false;
+        match name.to_ascii_lowercase().as_str() {
+            "vanish" | "v" | "sv" | "supervanish" => {
+                vanish_command(&sender, &args);
+                true
+            }
+            "vanish-list" => {
+                list_command(&sender);
+                true
+            }
+            "vanish-show" => {
+                let want = match args.first().map(String::as_str) {
+                    Some(v) if v.eq_ignore_ascii_case("on") => Some(true),
+                    Some(v) if v.eq_ignore_ascii_case("off") => Some(false),
+                    _ => None,
+                };
+                see_command(&sender, want);
+                true
+            }
+            _ => false,
         }
-        vanish_command(&sender, &args);
-        true
     }
 
     fn on_task(task: u32) {
@@ -765,20 +1004,44 @@ impl Guest for Vanish {
     }
 
     fn on_tab_complete(sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
-        if !matches!(label.to_ascii_lowercase().as_str(), "vanish" | "v" | "sv" | "supervanish") {
+        let label_lc = label.to_ascii_lowercase();
+        if label_lc == "vanish-list" {
             return Vec::new();
         }
-        let (can_use, can_others, can_list, can_reload, can_see_vanished) = match sender.kind {
-            SenderKind::Console => (true, true, true, true, true),
+        if label_lc == "vanish-show" {
+            let allowed = match sender.kind {
+                SenderKind::Console => true,
+                SenderKind::Player => {
+                    let id = sender.player.as_deref().unwrap_or(&sender.name);
+                    perm_granted(id, "sv.see")
+                }
+            };
+            if !allowed || args.len() > 1 {
+                return Vec::new();
+            }
+            let typed = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            return ["on", "off"]
+                .into_iter()
+                .filter(|sub| sub.starts_with(&typed))
+                .map(String::from)
+                .collect();
+        }
+        if !matches!(label_lc.as_str(), "vanish" | "v" | "sv" | "supervanish") {
+            return Vec::new();
+        }
+        let (can_use, can_others, can_list, can_reload, can_see_vanished, can_show) = match sender.kind {
+            SenderKind::Console => (true, true, true, true, true, true),
             SenderKind::Player => {
                 let id = sender.player.as_deref().unwrap_or(&sender.name);
-                let see = can_see(id);
+                let has_see = perm_granted(id, "sv.see");
+                let can_see_vanished = effective_see(has_see, see_override_for(id));
                 (
-                    player::has_permission(id, "sv.use"),
-                    player::has_permission(id, "sv.others"),
-                    see || player::has_permission(id, "sv.list"),
-                    player::has_permission(id, "sv.reload"),
-                    see,
+                    perm_granted(id, "sv.use"),
+                    perm_granted(id, "sv.others"),
+                    has_see || perm_granted(id, "sv.list"),
+                    perm_granted(id, "sv.reload"),
+                    can_see_vanished,
+                    has_see,
                 )
             }
         };
@@ -793,7 +1056,16 @@ impl Guest for Vanish {
         } else {
             Vec::new()
         };
-        build_tab_completions(&args, can_use, can_others, can_list, can_reload, can_see_vanished, &online)
+        build_tab_completions(
+            &args,
+            can_use,
+            can_others,
+            can_list,
+            can_reload,
+            can_see_vanished,
+            can_show,
+            &online,
+        )
     }
 }
 
@@ -855,6 +1127,26 @@ zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
         assert_eq!(parse_command(&s(&["off", "Alex"])), CommandAction::SetOther("Alex", false));
         assert_eq!(parse_command(&s(&["List"])), CommandAction::List);
         assert_eq!(parse_command(&s(&["RELOAD"])), CommandAction::Reload);
+        assert_eq!(parse_command(&s(&["show"])), CommandAction::See(None));
+        assert_eq!(parse_command(&s(&["SHOW", "on"])), CommandAction::See(Some(true)));
+        assert_eq!(parse_command(&s(&["show", "off"])), CommandAction::See(Some(false)));
+    }
+
+    #[test]
+    fn explicit_deny_and_sight_override_semantics() {
+        // Explicit deny wins over any boolean grant answer (incl. OP defaults).
+        assert!(!granted(Some(false), true));
+        assert!(!granted(Some(false), false));
+        assert!(granted(Some(true), true));
+        assert!(granted(None, true));
+        assert!(!granted(None, false));
+        // Sight follows permission; a stored false override hides even with
+        // permission, and revoking permission hides regardless of override.
+        assert!(effective_see(true, None));
+        assert!(!effective_see(true, Some(false)));
+        assert!(effective_see(true, Some(true)));
+        assert!(!effective_see(false, None));
+        assert!(!effective_see(false, Some(true)));
     }
 
     #[test]
@@ -876,21 +1168,113 @@ zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
             ("Alice".to_string(), false),
             ("HiddenStaff".to_string(), true),
         ];
-        // Has sv.others but NOT sv.see -> HiddenStaff must NOT appear
-        let res = build_tab_completions(&["".into()], true, true, false, false, false, &online);
+        // Has sv.others but NOT sv.see -> HiddenStaff must NOT appear, and
+        // `show` is not offered without sight rights.
+        let res = build_tab_completions(&["".into()], true, true, false, false, false, false, &online);
         assert!(res.contains(&"on".to_string()));
         assert!(res.contains(&"off".to_string()));
         assert!(res.contains(&"Alice".to_string()));
         assert!(!res.contains(&"HiddenStaff".to_string()));
         assert!(!res.contains(&"list".to_string()));
         assert!(!res.contains(&"reload".to_string()));
+        assert!(!res.contains(&"show".to_string()));
 
-        // Has sv.others AND sv.see -> HiddenStaff appears
-        let res_see = build_tab_completions(&["h".into()], true, true, true, true, true, &online);
+        // Has sv.others AND sv.see -> HiddenStaff appears, `show` offered.
+        let res_see = build_tab_completions(&["h".into()], true, true, true, true, true, true, &online);
         assert_eq!(res_see, vec!["HiddenStaff".to_string()]);
+        let res_show = build_tab_completions(&["s".into()], true, true, true, true, true, true, &online);
+        assert!(res_show.contains(&"show".to_string()));
+        let res_show_arg =
+            build_tab_completions(&["show".into(), "".into()], true, true, false, false, false, true, &online);
+        assert_eq!(res_show_arg, vec!["on".to_string(), "off".to_string()]);
 
         // Second argument after `on` also respects sv.see
-        let res2 = build_tab_completions(&["on".into(), "".into()], true, true, false, false, false, &online);
+        let res2 = build_tab_completions(&["on".into(), "".into()], true, true, false, false, false, false, &online);
         assert_eq!(res2, vec!["Alice".to_string()]);
+    }
+
+    #[test]
+    fn see_override_lookup_never_scans_roster_for_empty_map_or_uuid_keys() {
+        let empty: HashMap<String, bool> = HashMap::new();
+        // Empty override map: even a player name returns None in O(1) without calling resolver.
+        assert_eq!(
+            lookup_see_override(&empty, "Steve", |_| panic!("must not resolve when map is empty")),
+            None
+        );
+
+        let uuid_a = "550e8400-e29b-41d4-a716-446655440000";
+        let uuid_b = "123e4567-e89b-12d3-a456-426614174000";
+        let mut map = HashMap::new();
+        map.insert(uuid_a.to_string(), false);
+
+        // UUID hit (case-insensitive) -> returns Some(false) without calling resolver.
+        assert_eq!(
+            lookup_see_override(&map, "550E8400-E29B-41D4-A716-446655440000", |_| {
+                panic!("must not resolve on UUID hit")
+            }),
+            Some(false)
+        );
+        // UUID miss -> returns None without calling resolver (prevents O(players^2) scans).
+        assert_eq!(
+            lookup_see_override(&map, uuid_b, |_| panic!("must not resolve on UUID miss")),
+            None
+        );
+        // Non-UUID name against non-empty map -> resolves via single callback.
+        let mut called = 0;
+        assert_eq!(
+            lookup_see_override(&map, "Alice", |name| {
+                called += 1;
+                (name == "Alice").then(|| uuid_a.to_string())
+            }),
+            Some(false)
+        );
+        assert_eq!(called, 1);
+    }
+
+    #[test]
+    fn player_quit_listener_stays_active_for_see_override_with_zero_vanished_players() {
+        // 0 vanished players online, 0 overrides -> quit listener muted.
+        let idle = compute_listeners(false, false, false, true);
+        assert!(!idle.quit);
+        assert!(!idle.gameplay);
+        assert!(!idle.chat);
+
+        // 0 vanished players online, 1 viewer with `/vanish-show off` -> PlayerQuit MUST stay enabled
+        // while gameplay/chat events stay muted, so the session override is cleared on quit.
+        let mut overrides: HashMap<String, bool> = HashMap::new();
+        let staff = "550e8400-e29b-41d4-a716-446655440000";
+        overrides.insert(staff.to_string(), false);
+        let active = compute_listeners(false, false, !overrides.is_empty(), true);
+        assert!(active.quit, "PlayerQuit must remain active while see_override is non-empty");
+        assert!(!active.gameplay);
+        assert!(!active.chat);
+
+        // On quit, override is removed and PlayerQuit can be muted again.
+        assert!(overrides.remove(staff).is_some());
+        let after_quit = compute_listeners(false, false, !overrides.is_empty(), true);
+        assert!(!after_quit.quit);
+    }
+
+    #[test]
+    fn vanish_other_hides_vanished_target_when_sender_lacks_sv_see() {
+        // Player with sv.others but WITHOUT sv.see targeting a vanished player -> hidden as offline!
+        assert!(hides_vanished_target(false, false, true, false));
+        // With sv.see -> visible, allowed to toggle.
+        assert!(!hides_vanished_target(false, false, true, true));
+        // Non-vanished target -> visible even without sv.see.
+        assert!(!hides_vanished_target(false, false, false, false));
+        // Self-target -> never hidden from self.
+        assert!(!hides_vanished_target(false, true, true, false));
+        // Console -> never hidden.
+        assert!(!hides_vanished_target(true, false, true, false));
+    }
+
+    #[test]
+    fn default_admin_templates_are_english_and_clean_room() {
+        let def = Config::default();
+        for tmpl in [&def.admin_vanish, &def.admin_reappear, &def.admin_silent_join, &def.admin_silent_quit] {
+            assert!(tmpl.starts_with("&a[Vanish] "), "unexpected prefix in {tmpl:?}");
+            assert!(!tmpl.contains("[SV]"), "legacy branding leaked in {tmpl:?}");
+        }
     }
 }
