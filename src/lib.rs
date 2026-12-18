@@ -38,9 +38,10 @@ const CONFIG_FILE: &str = "config.yml";
 /// The persisted set in the plugin's data directory.
 const SET_FILE: &str = "vanished.txt";
 
-const NOT_ONLINE: &str = "That player is not online!";
-const DENIED: &str = "Denied access! You are not allowed to do this.";
-const NO_PLAYER: &str = "You must be a player to execute this command!";
+const PREFIX: &str = "&a[Vanish] ";
+const NOT_ONLINE: &str = "&cThat player is not online!";
+const DENIED: &str = "&cDenied access! You are not allowed to do this.";
+const NO_PLAYER: &str = "&cYou must be a player to execute this command!";
 
 /// Announcement texts and visibility gates (`plugins/vanish/config.yml`). Messages take
 /// `&` colour codes and `%p%` for the player name; an empty message is never sent.
@@ -259,19 +260,13 @@ fn fill(template: &str, name: &str) -> String {
     template.replace("%p%", name)
 }
 
-/// Plain text of a `&`-coded message: the known colour and decoration codes drop out (command replies
-/// and the console are plain lines).
-fn plain(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '&' && chars.peek().is_some_and(|n| "0123456789abcdefklmnorABCDEFKLMNOR".contains(*n)) {
-            chars.next();
-            continue;
-        }
-        out.push(c);
+/// Format a hardcoded vanish command reply with the clean-room `&a[Vanish] ` prefix.
+fn prefixed_legacy_json(src: &str) -> String {
+    if src.starts_with(PREFIX) {
+        legacy_to_json(src)
+    } else {
+        legacy_to_json(&format!("{PREFIX}{src}"))
     }
-    out
 }
 
 fn chat_target(sender: &CommandSender) -> ChatTarget {
@@ -564,7 +559,7 @@ fn parse_command<'a>(args: &'a [String]) -> CommandAction<'a> {
 
 /// `/vanish list` and the standalone `/vanish-list` root (`sv.list` or `sv.see`).
 fn list_command(sender: &CommandSender) {
-    let reply = |text: &str| server::send_chat(&chat_target(sender), &plain(text));
+    let reply = |text: &str| server::send_chat(&chat_target(sender), &prefixed_legacy_json(text));
     let actor = match sender.kind {
         SenderKind::Player => Some(sender.player.clone().unwrap_or_else(|| sender.name.clone())),
         SenderKind::Console => None,
@@ -582,9 +577,9 @@ fn list_command(sender: &CommandSender) {
         .collect();
     names.sort_unstable_by_key(|n| n.to_ascii_lowercase());
     if names.is_empty() {
-        reply("No players are currently vanished.");
+        reply("&eNo players are currently vanished.");
     } else {
-        reply(&format!("Vanished players ({}): {}", names.len(), names.join(", ")));
+        reply(&format!("&aVanished players (&e{}&a): &f{}", names.len(), names.join("&a, &f")));
     }
 }
 
@@ -592,7 +587,7 @@ fn list_command(sender: &CommandSender) {
 /// toggle whether the sender sees vanished players (`sv.see` required; the
 /// override is session-scoped and never grants sight the permission denies).
 fn see_command(sender: &CommandSender, want: Option<bool>) {
-    let reply = |text: &str| server::send_chat(&chat_target(sender), &plain(text));
+    let reply = |text: &str| server::send_chat(&chat_target(sender), &prefixed_legacy_json(text));
     let actor_id = match sender.kind {
         SenderKind::Player => sender.player.clone().unwrap_or_else(|| sender.name.clone()),
         SenderKind::Console => return reply(NO_PLAYER),
@@ -627,9 +622,9 @@ fn see_command(sender: &CommandSender, want: Option<bool>) {
         set_hidden_from(&info.uuid, w.eid, !next);
     }
     reply(if next {
-        "You will now see vanished players."
+        "&aYou will now see vanished players."
     } else {
-        "You will no longer see vanished players."
+        "&eYou will no longer see vanished players."
     });
 }
 
@@ -644,7 +639,8 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
         SenderKind::Player => Some(sender.player.clone().unwrap_or_else(|| sender.name.clone())),
         SenderKind::Console => None,
     };
-    let reply = |text: &str| server::send_chat(&chat_target(sender), &plain(text));
+    let reply = |text: &str| server::send_chat(&chat_target(sender), &prefixed_legacy_json(text));
+    let reply_cfg = |text: &str| server::send_chat(&chat_target(sender), &legacy_to_json(text));
     let action = parse_command(args);
 
     match action {
@@ -671,7 +667,7 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
                 )
             });
             sync_vanish_listeners(any_vanished, any_online_vanished, any_see_override, prevent_chat);
-            reply("Vanish configuration reloaded.");
+            reply("&aVanish configuration reloaded.");
             return;
         }
         _ => {}
@@ -725,7 +721,7 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
     // target is an operator; OP alone grants no such protection (the node
     // defaults to `false` in the manifest).
     if actor.is_some() && !self_target && perm_granted(&subject.uuid, "sv.notoggle") {
-        return reply(&format!("You're not allowed to change {}'s visibility!", subject.name));
+        return reply(&format!("&cYou're not allowed to change &e{}&c's visibility!", subject.name));
     }
     let next_vanished = desired_state.unwrap_or(!was_vanished);
     if next_vanished == was_vanished {
@@ -738,18 +734,18 @@ fn vanish_command(sender: &CommandSender, args: &[String]) {
                 }
             });
             if !msg.is_empty() {
-                reply(&fill(&msg, &subject.name));
+                reply_cfg(&fill(&msg, &subject.name));
             }
         } else {
             let state_word = if was_vanished { "already invisible" } else { "already visible" };
-            reply(&format!("Player {} is {}!", subject.name, state_word));
+            reply(&format!("&ePlayer &f{} &eis {}!", subject.name, state_word));
         }
         return;
     }
     set_vanished(&subject.uuid, &subject.name, subject.eid, next_vanished);
     if !self_target {
         let template = with_state(|s| if was_vanished { s.config.show_other.clone() } else { s.config.hide_other.clone() });
-        reply(&fill(&template, &subject.name));
+        reply_cfg(&fill(&template, &subject.name));
     }
 }
 
@@ -1106,9 +1102,13 @@ zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz
     }
 
     #[test]
-    fn plain_strips_legacy_codes_only() {
-        assert_eq!(plain("&aPlayer &eSteve&a is now invisible!"), "Player Steve is now invisible!");
-        assert_eq!(plain("A & B &z &LBold"), "A & B &z Bold");
+    fn prefixed_legacy_json_preserves_colors_and_avoids_double_prefix() {
+        let json = prefixed_legacy_json("&cThat player is not online!");
+        assert!(json.contains("[Vanish] "), "expected [Vanish] prefix in {json}");
+        assert!(json.contains("\"green\""), "expected green prefix in {json}");
+        assert!(json.contains("\"red\""), "expected red error in {json}");
+        let already = prefixed_legacy_json("&a[Vanish] &eSteve");
+        assert_eq!(already.matches("[Vanish]").count(), 1, "must not double-prefix {already}");
     }
 
     #[test]
