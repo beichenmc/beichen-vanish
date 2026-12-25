@@ -1,0 +1,411 @@
+namespace xb_vanish
+
+priv fn prepare_player_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+}
+
+priv fn join_player(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    handle_event(mut ctx)
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "toggle /v on and off emits SetVanished fake quit/join and notifies staff" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 1u64, "Alice", 2u8) == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 2u64, 2u64, "Bob", 2u8) == xb_api.HOT_RET_ALLOW
+
+    // /v enables vanish for Alice
+    prepare_player_cmd(mut ctx, 3u64, 1u64, "Alice", 2u8, "/v")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert is_vanished_name(ctx, "Alice")
+    assert ctx.flags.lookup("vanished:alice") is .Some(v) && v
+    assert ctx.lists.get_view("vanished_names") is .Some(names) && names.len() == 1u64 && names[0] == "alice"
+    assert ctx.reply_text.contains("now vanished")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SetVanished { target, vanished, see_level }
+        && target == 1u64 && vanished && see_level == VANISH_SEE_LEVEL
+    assert ctx.actions[1] is .Broadcast { text } && text == "§eAlice left the game"
+    assert ctx.actions[2] is .SendMessage { target, text }
+        && target == 2u64 && text.contains("Alice vanished")
+
+    // /v again disables vanish for Alice
+    prepare_player_cmd(mut ctx, 4u64, 1u64, "Alice", 2u8, "/v")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert !is_vanished_name(ctx, "Alice")
+    assert ctx.flags.lookup("vanished:alice") is .Some(v2) && !v2
+    assert ctx.lists.get_view("vanished_names") is .Some(names2) && names2.is_empty()
+    assert ctx.reply_text.contains("no longer vanished")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SetVanished { target, vanished, see_level }
+        && target == 1u64 && !vanished && see_level == 0u8
+    assert ctx.actions[1] is .Broadcast { text } && text == "§eAlice joined the game"
+    assert ctx.actions[2] is .SendMessage { target, text }
+        && target == 2u64 && text.contains("Alice is now visible")
+}
+
+test "vanish commands enforce op >= 2 and support aliases and list" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op denied
+    prepare_player_cmd(mut ctx, 1u64, 10u64, "Guest", 0u8, "/vanish")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert !is_vanished_name(ctx, "Guest")
+    assert ctx.reply_text.contains("permission")
+    assert ctx.actions.is_empty()
+
+    // /sv on and /supervanish targeting another player
+    assert join_player(mut ctx, 2u64, 1u64, "Alice", 2u8) == xb_api.HOT_RET_ALLOW
+    assert join_player(mut ctx, 3u64, 2u64, "Bob", 2u8) == xb_api.HOT_RET_ALLOW
+    prepare_player_cmd(mut ctx, 4u64, 1u64, "Alice", 2u8, "/sv on")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_vanished_name(ctx, "alice")
+
+    prepare_player_cmd(mut ctx, 5u64, 1u64, "Alice", 2u8, "/supervanish Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_vanished_name(ctx, "bob")
+
+    // /vanish-list preserves display casing
+    prepare_player_cmd(mut ctx, 6u64, 1u64, "Alice", 2u8, "/vanish-list")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == "§7[Vanish] §fVanished (2): §eAlice, Bob"
+
+    // /vanish off Bob
+    prepare_player_cmd(mut ctx, 7u64, 1u64, "Alice", 2u8, "/vanish off Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert !is_vanished_name(ctx, "Bob")
+    assert ctx.actions[0] is .SetVanished { target, vanished, .. } && target == 2u64 && !vanished
+
+    // /vanish list after removal
+    prepare_player_cmd(mut ctx, 8u64, 1u64, "Alice", 2u8, "/vanish list")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == "§7[Vanish] §fVanished (1): §eAlice"
+}
+
+test "vanished state persists across quit rejoin and live reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert join_player(mut ctx, 1u64, 5u64, "ModAlice", 2u8) == xb_api.HOT_RET_ALLOW
+    prepare_player_cmd(mut ctx, 2u64, 5u64, "ModAlice", 2u8, "/vanish on")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_vanished_name(ctx, "modalice")
+
+    // Quit keeps vanished flag and list
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 3u64, 0u64)
+    ctx.actor_id = 5u64
+    ctx.actor_name = xb_api.own_str("ModAlice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_vanished_name(ctx, "modalice")
+    assert vanished_count(ctx) == 1u64
+
+    // Live reload preserves vanished set and custom config flags
+    ctx.flags.insert(xb_api.own_str(FLAG_FAKE_MESSAGES), false)
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 4u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_vanished_name(ctx, "modalice")
+    assert vanished_count(ctx) == 1u64
+    assert !fake_messages_enabled(ctx)
+
+    // /vanish reload keeps persisted state
+    prepare_player_cmd(mut ctx, 5u64, 5u64, "ModAlice", 2u8, "/vanish reload")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("vanished=1")
+
+    // Rejoin with a new connection id automatically re-emits SetVanished
+    assert join_player(mut ctx, 6u64, 99u64, "ModAlice", 2u8) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .SetVanished { target, vanished, see_level }
+        && target == 99u64 && vanished && see_level == VANISH_SEE_LEVEL
+    assert ctx.actions[1] is .SendMessage { target, text }
+        && target == 99u64 && text.contains("still vanished")
+}
+
+test "silent container open marks silent view and sends actionbar" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Visible player does not trigger silent container actionbar
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_OPEN, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Vanish Alice -> container open sends silent actionbar and marks silent view
+    prepare_player_cmd(mut ctx, 2u64, 1u64, "Alice", 2u8, "/v")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_OPEN, 3u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.flags.lookup("silent_view:alice") is .Some(sv) && sv
+    assert ctx.counters.lookup("silent_opens") is .Some(cnt) && cnt == 1i64
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendActionBar { target, text }
+        && target == 1u64 && text == "Opening container silently"
+}
+
+test "damage suppression cancels hits on vanished victim when protect_vanished enabled" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    prepare_player_cmd(mut ctx, 1u64, 1u64, "Alice", 2u8, "/v")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    // Vanished victim Alice attacked by Bob -> cancelled
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 2u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.target_id = 2u64
+    ctx.target_name = xb_api.own_str("Bob")
+    ctx.text_arg = xb_api.own_str("player_attack")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+
+    // Visible victim Bob attacked by vanished Alice -> allowed
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 3u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    ctx.target_id = 1u64
+    ctx.target_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("player_attack")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+
+    // Disabling protect_vanished allows damage on vanished victim
+    ctx.flags.insert(xb_api.own_str(FLAG_PROTECT_VANISHED), false)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 4u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.target_id = 2u64
+    ctx.target_name = xb_api.own_str("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+}
+
+test "tab complete hides vanished players from non-ops and show-off staff" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    prepare_player_cmd(mut ctx, 1u64, 1u64, "Alice", 2u8, "/v")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    // Non-op completing /msg sees only Bob
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 2u64, 2u64)
+    ctx.actor_id = 3u64
+    ctx.actor_name = xb_api.own_str("Guest")
+    ctx.actor_op_level = 0u8
+    ctx.online_players = [xb_api.own_str("Alice"), xb_api.own_str("Bob")]
+    ctx.text_arg = xb_api.own_str("/msg ")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "Bob"
+
+    // Op completing /msg sees Alice and Bob
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 3u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    ctx.actor_op_level = 2u8
+    ctx.online_players = [xb_api.own_str("Alice"), xb_api.own_str("Bob")]
+    ctx.text_arg = xb_api.own_str("/msg ")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 2u64
+    assert ctx.suggestions.contains("Alice") && ctx.suggestions.contains("Bob")
+
+    // Pre-populated suggestions also filter vanished players for non-op
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 4u64, 2u64)
+    ctx.actor_id = 3u64
+    ctx.actor_name = xb_api.own_str("Guest")
+    ctx.actor_op_level = 0u8
+    ctx.suggestions = [xb_api.own_str("alice"), xb_api.own_str("Bob")]
+    ctx.text_arg = xb_api.own_str("/tp ")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "Bob"
+
+    // /vanish-show off hides vanished players from Bob until turned back on
+    prepare_player_cmd(mut ctx, 5u64, 2u64, "Bob", 2u8, "/vanish-show off")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 6u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    ctx.actor_op_level = 2u8
+    ctx.online_players = [xb_api.own_str("Alice"), xb_api.own_str("Bob")]
+    ctx.text_arg = xb_api.own_str("/msg ")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64 && ctx.suggestions[0] == "Bob"
+
+    prepare_player_cmd(mut ctx, 7u64, 2u64, "Bob", 2u8, "/vanish show on")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 8u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    ctx.actor_op_level = 2u8
+    ctx.online_players = [xb_api.own_str("Alice"), xb_api.own_str("Bob")]
+    ctx.text_arg = xb_api.own_str("/msg ")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 2u64
+}
+
+priv fn fuzz_name(idx: u64) -> str {
+    if idx == 0u64 { "Alice" }
+    else if idx == 1u64 { "Bob" }
+    else if idx == 2u64 { "Charlie" }
+    else { "Dana" }
+}
+
+priv fn check_vanish_invariants(ctx: xb_api.HotPluginContext) {
+    let list_len = vanished_count(ctx)
+    let flagged_count: u64 = 0u64
+    for j in 0u64..4u64 {
+        let lower = to_lower_ascii(fuzz_name(j))
+        let is_v = is_vanished_lower(ctx, lower)
+        let in_list = match ctx.lists.get_view(LIST_VANISHED_KEY) {
+            .Some(items) => items.contains(lower),
+            .None => false,
+        }
+        assert is_v == in_list
+        if is_v {
+            flagged_count += 1u64
+        }
+    }
+    assert flagged_count == list_len
+}
+
+priv fn run_vanish_fuzz_ops(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let p_idx = (b / 8u64) % 4u64
+        let pid = p_idx + 1u64
+        let name = fuzz_name(p_idx)
+        let op_lv: u8 = if op == 6u64 { 0u8 } else { 2u8 }
+
+        if op == 0u64 {
+            assert join_player(mut ctx, step, pid, name, op_lv) == xb_api.HOT_RET_ALLOW
+        } else if op == 1u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, step, 2u64)
+            ctx.actor_id = pid
+            ctx.actor_name = xb_api.own_str(name)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else if op == 2u64 {
+            prepare_player_cmd(mut ctx, step, pid, name, 2u8, "/v")
+            assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        } else if op == 3u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_OPEN, step, 2u64)
+            ctx.actor_id = pid
+            ctx.actor_name = xb_api.own_str(name)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            if is_vanished_name(ctx, name) {
+                assert ctx.actions.len() == 1u64
+            } else {
+                assert ctx.actions.is_empty()
+            }
+        } else if op == 4u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, step, 2u64)
+            ctx.actor_id = pid
+            ctx.actor_name = xb_api.own_str(name)
+            let ret = handle_event(mut ctx)
+            if is_vanished_name(ctx, name) {
+                assert ret == xb_api.HOT_RET_CANCEL
+            } else {
+                assert ret == xb_api.HOT_RET_ALLOW
+            }
+        } else if op == 5u64 {
+            let before = vanished_count(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert vanished_count(ctx) == before
+        } else if op == 6u64 {
+            // Non-op tab completion must never leak vanished names
+            ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, step, 4u64)
+            ctx.actor_id = 99u64
+            ctx.actor_name = xb_api.own_str("Observer")
+            ctx.actor_op_level = 0u8
+            ctx.online_players = [
+                xb_api.own_str("Alice"),
+                xb_api.own_str("Bob"),
+                xb_api.own_str("Charlie"),
+                xb_api.own_str("Dana"),
+            ]
+            ctx.text_arg = xb_api.own_str("/msg ")
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            for k in 0u64..ctx.suggestions.len() {
+                assert !is_vanished_name(ctx, ctx.suggestions[k])
+            }
+        } else {
+            prepare_player_cmd(mut ctx, step, pid, name, 2u8, "/vanish-list")
+            assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        }
+
+        check_vanish_invariants(ctx)
+    }
+
+    (vanished_count(ctx), ctx.reload_count, ctx.events_handled)
+}
+
+/// Pure-Blood VM-fuzzable invariant and determinism test (`blood test plugins/xb_vanish --engine vm --fuzz 3s`).
+test "fuzz vanish plugin invariants and reload persistence" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_vanish_fuzz_ops(ops.view_of())
+    let r2 = run_vanish_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}
+
+test "player quit clears stale conn id counter" {
+    let ctx = xb_api.HotPluginContext.new("xb_vanish")
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    ctx.actor_id = 77u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 2u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.counters.lookup("id:alice") is .Some(id1) && id1 == 77i64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 2u64, 0u64)
+    ctx.actor_id = 77u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.counters.lookup("id:alice").is_none()
+}

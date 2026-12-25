@@ -1,0 +1,632 @@
+/// Pure-Blood staff vanish engine for XBeichen (`caps: []`).
+///
+/// Persistent state lives strictly inside `xb_api.HotPluginContext` so every
+/// vanished player, display casing, staff visibility toggle, and config flag
+/// survives logout, rejoin, and live `/xreload` swaps with zero `.rodata` leaks:
+/// - `ctx.flags["vanished:<lower_name>"]`: `true` while vanished
+/// - `ctx.lists["vanished_names"]`: deduplicated lowercase vanished names
+/// - `ctx.flags["show:<lower_name>"]`: session staff-see toggle (default `true` for op >= 2)
+/// - `ctx.flags["silent_view:<lower_name>"]`: marked `true` on silent container open
+/// - `ctx.flags["cfg:fake_messages"]` / `cfg:protect_vanished` / `cfg:silent_containers` / `cfg:notify_staff`
+/// - `ctx.kv["display:<lower_name>"]`: last observed display-case player name
+/// - `ctx.counters["id:<lower_name>"]`: last observed connection ID for online targets
+/// - `ctx.lists["online_ops"]`: currently online op >= 2 lowercase names (for staff notifications)
+namespace xb_vanish
+
+pub const VANISH_SEE_LEVEL: u8 = 2u8
+pub const LIST_VANISHED_KEY: str = "vanished_names"
+pub const LIST_ONLINE_OPS_KEY: str = "online_ops"
+pub const FLAG_FAKE_MESSAGES: str = "cfg:fake_messages"
+pub const FLAG_PROTECT_VANISHED: str = "cfg:protect_vanished"
+pub const FLAG_SILENT_CONTAINERS: str = "cfg:silent_containers"
+pub const FLAG_NOTIFY_STAFF: str = "cfg:notify_staff"
+pub const SILENT_CONTAINER_ACTIONBAR: str = "Opening container silently"
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn vanished_flag_key(lower_name: str) -> str {
+    xb_api.own_str("vanished:$lower_name")
+}
+
+pub fn show_flag_key(lower_name: str) -> str {
+    xb_api.own_str("show:$lower_name")
+}
+
+pub fn silent_view_flag_key(lower_name: str) -> str {
+    xb_api.own_str("silent_view:$lower_name")
+}
+
+pub fn display_kv_key(lower_name: str) -> str {
+    xb_api.own_str("display:$lower_name")
+}
+
+pub fn id_counter_key(lower_name: str) -> str {
+    xb_api.own_str("id:$lower_name")
+}
+
+/// Ensures default configuration flags and the `vanished_names` list exist
+/// without overwriting any state preserved across `/xreload`.
+pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.flags.contains(FLAG_FAKE_MESSAGES) {
+        ctx.flags.insert(xb_api.own_str(FLAG_FAKE_MESSAGES), true)
+    }
+    if !ctx.flags.contains(FLAG_PROTECT_VANISHED) {
+        ctx.flags.insert(xb_api.own_str(FLAG_PROTECT_VANISHED), true)
+    }
+    if !ctx.flags.contains(FLAG_SILENT_CONTAINERS) {
+        ctx.flags.insert(xb_api.own_str(FLAG_SILENT_CONTAINERS), true)
+    }
+    if !ctx.flags.contains(FLAG_NOTIFY_STAFF) {
+        ctx.flags.insert(xb_api.own_str(FLAG_NOTIFY_STAFF), true)
+    }
+    if !ctx.lists.contains(LIST_VANISHED_KEY) {
+        ctx.lists.insert(xb_api.own_str(LIST_VANISHED_KEY), [])
+    }
+    if !ctx.lists.contains(LIST_ONLINE_OPS_KEY) {
+        ctx.lists.insert(xb_api.own_str(LIST_ONLINE_OPS_KEY), [])
+    }
+}
+
+pub fn fake_messages_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_FAKE_MESSAGES) ?? true
+}
+
+pub fn protect_vanished_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_PROTECT_VANISHED) ?? true
+}
+
+pub fn silent_containers_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_SILENT_CONTAINERS) ?? true
+}
+
+pub fn notify_staff_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_NOTIFY_STAFF) ?? true
+}
+
+pub fn is_vanished_lower(ctx: xb_api.HotPluginContext, lower_name: str) -> bool {
+    if lower_name.is_empty() {
+        return false
+    }
+    ctx.flags.lookup("vanished:$lower_name") ?? false
+}
+
+pub fn is_vanished_name(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    is_vanished_lower(ctx, to_lower_ascii(player_name))
+}
+
+pub fn can_see_vanished(ctx: xb_api.HotPluginContext, viewer_name: str, op_level: u8) -> bool {
+    if op_level < VANISH_SEE_LEVEL {
+        return false
+    }
+    let lower = to_lower_ascii(viewer_name)
+    if lower.is_empty() {
+        return true
+    }
+    ctx.flags.lookup("show:$lower") ?? true
+}
+
+pub fn display_name_for(ctx: xb_api.HotPluginContext, lower_name: str) -> str {
+    match ctx.kv.get_view("display:$lower_name") {
+        .Some(saved) => xb_api.own_str(saved),
+        .None => xb_api.own_str(lower_name),
+    }
+}
+
+pub fn vanished_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(LIST_VANISHED_KEY) {
+        .Some(items) => items.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn list_add_unique(mut ctx: xb_api.HotPluginContext, list_key: str, value: str) {
+    let owned = xb_api.own_str(value)
+    let next: Vec<str> = []
+    let found = false
+    if ctx.lists.get_view(list_key) is .Some(existing) {
+        for i in 0..existing.len() {
+            let item = xb_api.own_str(existing[i])
+            if item == owned {
+                found = true
+            }
+            next.push(move item)
+        }
+    }
+    if !found {
+        next.push(move owned)
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move next)
+}
+
+priv fn list_remove(mut ctx: xb_api.HotPluginContext, list_key: str, value: str) {
+    let next: Vec<str> = []
+    if ctx.lists.get_view(list_key) is .Some(existing) {
+        for i in 0..existing.len() {
+            if existing[i] != value {
+                next.push(xb_api.own_str(existing[i]))
+            }
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move next)
+}
+
+/// Records the actor's connection ID, display casing, and online op status.
+pub fn remember_actor(mut ctx: xb_api.HotPluginContext) {
+    if ctx.actor_name.is_empty() {
+        return
+    }
+    let lower = to_lower_ascii(ctx.actor_name)
+    ctx.kv.insert(display_kv_key(lower), xb_api.own_str(ctx.actor_name))
+    if ctx.actor_id != 0u64 {
+        ctx.counters.insert(id_counter_key(lower), ctx.actor_id.cast_signed())
+    }
+    if ctx.actor_op_level >= VANISH_SEE_LEVEL {
+        list_add_unique(mut ctx, LIST_ONLINE_OPS_KEY, lower)
+    } else {
+        list_remove(mut ctx, LIST_ONLINE_OPS_KEY, lower)
+    }
+}
+
+priv fn resolve_known_id(ctx: xb_api.HotPluginContext, lower_name: str) -> u64 {
+    match ctx.counters.lookup("id:$lower_name") {
+        .Some(raw) if raw > 0i64 => raw.cast_unsigned(),
+        _ => 0u64,
+    }
+}
+
+priv fn notify_other_staff(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    target_id: u64,
+    message: str,
+) {
+    if !notify_staff_enabled(ctx) {
+        return
+    }
+    let recipients: Vec<u64> = []
+    if ctx.lists.get_view(LIST_ONLINE_OPS_KEY) is .Some(ops) {
+        for i in 0..ops.len() {
+            let op_id = resolve_known_id(ctx, ops[i])
+            if op_id != 0u64 && op_id != actor_id && op_id != target_id && !recipients.contains(op_id) {
+                recipients.push(op_id)
+            }
+        }
+    }
+    for i in 0..recipients.len() {
+        ctx.emit_message(recipients[i], message)
+    }
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, text: str) {
+    ctx.reply_text = xb_api.own_str(text)
+}
+
+/// Persists a player's vanish state, emits `SetVanished`, optional fake quit/join
+/// broadcast, and notifies target + other online staff.
+pub fn set_player_vanished(
+    mut ctx: xb_api.HotPluginContext,
+    target_name: str,
+    target_id_hint: u64,
+    vanished: bool,
+) -> bool {
+    let trimmed = target_name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let lower = to_lower_ascii(trimmed)
+    let was_vanished = is_vanished_lower(ctx, lower)
+    let display = if !ctx.kv.contains("display:$lower") {
+        ctx.kv.insert(display_kv_key(lower), xb_api.own_str(trimmed))
+        xb_api.own_str(trimmed)
+    } else if target_id_hint != 0u64 && target_id_hint == ctx.actor_id {
+        ctx.kv.insert(display_kv_key(lower), xb_api.own_str(trimmed))
+        xb_api.own_str(trimmed)
+    } else {
+        display_name_for(ctx, lower)
+    }
+
+    ctx.flags.insert(vanished_flag_key(lower), vanished)
+    if vanished {
+        list_add_unique(mut ctx, LIST_VANISHED_KEY, lower)
+    } else {
+        list_remove(mut ctx, LIST_VANISHED_KEY, lower)
+        ctx.flags.insert(silent_view_flag_key(lower), false)
+    }
+
+    let resolved_id = if target_id_hint != 0u64 {
+        ctx.counters.insert(id_counter_key(lower), target_id_hint.cast_signed())
+        target_id_hint
+    } else {
+        resolve_known_id(ctx, lower)
+    }
+
+    if resolved_id != 0u64 {
+        let see_level = if vanished { VANISH_SEE_LEVEL } else { 0u8 }
+        ctx.emit_set_vanished(resolved_id, vanished, see_level)
+    }
+
+    if was_vanished != vanished {
+        if fake_messages_enabled(ctx) {
+            if vanished {
+                ctx.emit_broadcast("§e$display left the game")
+            } else {
+                ctx.emit_broadcast("§e$display joined the game")
+            }
+        }
+        let staff_note = if vanished {
+            "§7[Vanish] §f$display vanished."
+        } else {
+            "§7[Vanish] §f$display is now visible."
+        }
+        notify_other_staff(mut ctx, ctx.actor_id, resolved_id, staff_note)
+        if resolved_id != 0u64 && resolved_id != ctx.actor_id {
+            let target_note = if vanished {
+                "§7[Vanish] §fYou are now vanished."
+            } else {
+                "§7[Vanish] §fYou are now visible."
+            }
+            ctx.emit_message(resolved_id, target_note)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn handle_join(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    remember_actor(mut ctx)
+    if is_vanished_name(ctx, ctx.actor_name) {
+        if ctx.actor_id != 0u64 {
+            ctx.emit_set_vanished(ctx.actor_id, true, VANISH_SEE_LEVEL)
+            ctx.emit_message(ctx.actor_id, "§7[Vanish] §fYou are still vanished.")
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+pub fn handle_quit(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !ctx.actor_name.is_empty() {
+        let lower = to_lower_ascii(ctx.actor_name)
+        list_remove(mut ctx, LIST_ONLINE_OPS_KEY, lower)
+        ctx.flags.insert(silent_view_flag_key(lower), false)
+        let _ = ctx.counters.remove("id:$lower")
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+pub fn handle_container_open(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if silent_containers_enabled(ctx) && is_vanished_name(ctx, ctx.actor_name) {
+        let lower = to_lower_ascii(ctx.actor_name)
+        ctx.flags.insert(silent_view_flag_key(lower), true)
+        let prev = ctx.counters.lookup("silent_opens") ?? 0i64
+        ctx.counters.insert(xb_api.own_str("silent_opens"), prev + 1i64)
+        if ctx.actor_id != 0u64 {
+            ctx.emit_send_action_bar(ctx.actor_id, SILENT_CONTAINER_ACTIONBAR)
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Cancels incoming mob/player damage on a vanished victim when `cfg:protect_vanished`
+/// is enabled. Follows XBeichen's `HOT_EVENT_PLAYER_DAMAGE` host contract where
+/// `ctx.actor_name` / `ctx.actor_id` is the victim and `ctx.target_name` is the attacker.
+pub fn handle_player_damage(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    if protect_vanished_enabled(ctx) && is_vanished_name(ctx, ctx.actor_name) {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("Target is vanished")
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn starts_with_ignore_ascii_case(haystack: str, prefix: str) -> bool {
+    if prefix.len() > haystack.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = haystack.byte(i)
+        let b = prefix.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_tokens(input: str) -> Vec<str> {
+    let raw = input.split(" ")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn is_vanish_cmd_name(lower_cmd: str) -> bool {
+    lower_cmd == "vanish"
+        || lower_cmd == "v"
+        || lower_cmd == "sv"
+        || lower_cmd == "supervanish"
+}
+
+priv fn push_unique_owned(mut out: Vec<str>, candidate: str) {
+    let owned = xb_api.own_str(candidate)
+    if !out.contains(owned) {
+        out.push(move owned)
+    }
+}
+
+priv fn last_token_and_prefix(raw_input: str) -> (bool, str, str) {
+    let ends_space = raw_input.ends_with(" ")
+    let has_space = raw_input.contains(" ")
+    let trimmed = raw_input.trim()
+    if trimmed.is_empty() {
+        return (false, "", "")
+    }
+    let toks = split_tokens(trimmed)
+    if toks.is_empty() {
+        return (false, "", "")
+    }
+    let first = to_lower_ascii(toks[0])
+    let first_no_slash = if first.starts_with("/") {
+        first[1..first.len()].clone()
+    } else {
+        first.clone()
+    }
+    let last_prefix = if ends_space { "" } else { toks[toks.len() - 1].clone() }
+    (has_space, first_no_slash, last_prefix)
+}
+
+/// Filters vanished players from pre-populated suggestions and generates
+/// player/subcommand completions from `ctx.online_players` for `HOT_EVENT_TAB_COMPLETE`.
+pub fn handle_tab_complete(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    let can_see = can_see_vanished(ctx, ctx.actor_name, ctx.actor_op_level)
+    let is_staff = ctx.actor_op_level >= VANISH_SEE_LEVEL
+
+    let raw = ctx.text_arg
+    let (has_space, first_cmd, prefix) = last_token_and_prefix(raw)
+
+    // Case 1: Command-name completion (starts with '/' and no argument space yet).
+    // Append staff vanish commands even when vanilla commands (e.g. `version`) are pre-seeded.
+    if raw.trim().starts_with("/") && !has_space {
+        if is_staff {
+            let cmd_prefix = prefix[1..prefix.len()]
+            let cmds: Vec<str> = ["vanish", "v", "sv", "supervanish", "vanish-list", "vanish-show"]
+            for i in 0..cmds.len() {
+                if starts_with_ignore_ascii_case(cmds[i], cmd_prefix) {
+                    push_unique_owned(mut ctx.suggestions, "/${cmds[i]}")
+                }
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    // Case 2: Caller pre-populated argument/player suggestions -> filter vanished names for non-staff viewers.
+    if !ctx.suggestions.is_empty() {
+        if !can_see {
+            let filtered: Vec<str> = []
+            for i in 0..ctx.suggestions.len() {
+                let s = ctx.suggestions[i]
+                if !is_vanished_name(ctx, s) {
+                    filtered.push(xb_api.own_str(s))
+                }
+            }
+            ctx.suggestions = filtered
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    // Case 3: /vanish subcommands when completing arguments as staff.
+    if has_space && is_vanish_cmd_name(first_cmd) && is_staff {
+        let toks = split_tokens(raw.trim())
+        let arg_pos = if raw.ends_with(" ") { toks.len() } else { toks.len() - 1 }
+        if arg_pos == 1u64 {
+            let subs: Vec<str> = ["on", "off", "list", "show", "reload"]
+            for i in 0..subs.len() {
+                if starts_with_ignore_ascii_case(subs[i], prefix) {
+                    push_unique_owned(mut ctx.suggestions, subs[i])
+                }
+            }
+        } else if arg_pos == 2u64 && to_lower_ascii(toks[1]) == "show" {
+            let modes: Vec<str> = ["on", "off"]
+            for i in 0..modes.len() {
+                if starts_with_ignore_ascii_case(modes[i], prefix) {
+                    push_unique_owned(mut ctx.suggestions, modes[i])
+                }
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+    }
+
+    // Case 4: Suggest visible online player names matching the active prefix.
+    for i in 0..ctx.online_players.len() {
+        let p = ctx.online_players[i]
+        if (can_see || !is_vanished_name(ctx, p)) && starts_with_ignore_ascii_case(p, prefix) {
+            push_unique_owned(mut ctx.suggestions, p)
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_list_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let names: Vec<str> = []
+    if ctx.lists.get_view(LIST_VANISHED_KEY) is .Some(stored) {
+        for i in 0..stored.len() {
+            names.push(display_name_for(ctx, stored[i]))
+        }
+    }
+    if names.is_empty() {
+        set_reply(mut ctx, "§7[Vanish] §fNo players are currently vanished.")
+    } else {
+        let joined = std.text.join(names, ", ")
+        set_reply(mut ctx, "§7[Vanish] §fVanished (${names.len()}): §e$joined")
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_show_command(mut ctx: xb_api.HotPluginContext, mode_opt: Option<str>) -> i32 {
+    if ctx.actor_name.is_empty() {
+        set_reply(mut ctx, "§c[Vanish] No actor specified.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let lower = to_lower_ascii(ctx.actor_name)
+    let current = ctx.flags.lookup("show:$lower") ?? true
+    let next = match mode_opt {
+        .Some(raw) => {
+            let m = to_lower_ascii(raw)
+            if m == "on" || m == "true" {
+                true
+            } else if m == "off" || m == "false" {
+                false
+            } else {
+                set_reply(mut ctx, "§cUsage: /vanish show [on|off]")
+                return xb_api.HOT_RET_CANCEL
+            }
+        },
+        .None => !current,
+    }
+    ctx.flags.insert(show_flag_key(lower), next)
+    if next {
+        set_reply(mut ctx, "§7[Vanish] §aYou can now see vanished players.")
+    } else {
+        set_reply(mut ctx, "§7[Vanish] §eVanished players are now hidden from you.")
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_toggle_command(
+    mut ctx: xb_api.HotPluginContext,
+    target_name: str,
+    target_id_hint: u64,
+    mode_opt: Option<bool>,
+) -> i32 {
+    let lower = to_lower_ascii(target_name)
+    let currently = is_vanished_lower(ctx, lower)
+    let next = mode_opt ?? !currently
+    let changed = set_player_vanished(mut ctx, target_name, target_id_hint, next)
+    let display = display_name_for(ctx, lower)
+    let is_self = target_id_hint != 0u64 && target_id_hint == ctx.actor_id
+    if is_self {
+        if next {
+            if changed {
+                set_reply(mut ctx, "§7[Vanish] §aYou are now vanished.")
+            } else {
+                set_reply(mut ctx, "§7[Vanish] §eYou are already vanished.")
+            }
+        } else {
+            if changed {
+                set_reply(mut ctx, "§7[Vanish] §cYou are no longer vanished.")
+            } else {
+                set_reply(mut ctx, "§7[Vanish] §eYou are already visible.")
+            }
+        }
+    } else {
+        if next {
+            if changed {
+                set_reply(mut ctx, "§7[Vanish] §a$display is now vanished.")
+            } else {
+                set_reply(mut ctx, "§7[Vanish] §e$display is already vanished.")
+            }
+        } else {
+            if changed {
+                set_reply(mut ctx, "§7[Vanish] §c$display is no longer vanished.")
+            } else {
+                set_reply(mut ctx, "§7[Vanish] §e$display is already visible.")
+            }
+        }
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    let trimmed = ctx.text_arg.trim()
+    let raw = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let toks = split_tokens(raw)
+    if toks.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let cmd = to_lower_ascii(toks[0])
+    let is_list_alias = cmd == "vanish-list"
+    let is_show_alias = cmd == "vanish-show"
+    if !is_vanish_cmd_name(cmd) && !is_list_alias && !is_show_alias {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    ctx.handled_command = true
+    ctx.cancel_event = true
+
+    if ctx.actor_op_level < VANISH_SEE_LEVEL {
+        set_reply(mut ctx, "§cYou do not have permission to use vanish.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    remember_actor(mut ctx)
+
+    if is_list_alias {
+        return handle_list_command(mut ctx)
+    }
+
+    if is_show_alias {
+        let mode_opt: Option<str> = if toks.len() >= 2u64 { .Some(toks[1].clone()) } else { .None }
+        return handle_show_command(mut ctx, mode_opt)
+    }
+
+    if toks.len() == 1u64 {
+        return handle_toggle_command(mut ctx, ctx.actor_name, ctx.actor_id, .None)
+    }
+
+    let arg1 = to_lower_ascii(toks[1])
+    if arg1 == "list" {
+        return handle_list_command(mut ctx)
+    }
+    if arg1 == "show" {
+        let mode_opt: Option<str> = if toks.len() >= 3u64 { .Some(toks[2].clone()) } else { .None }
+        return handle_show_command(mut ctx, mode_opt)
+    }
+    if arg1 == "reload" {
+        ensure_defaults(mut ctx)
+        set_reply(mut ctx, "§7[Vanish] §aReloaded (vanished=${vanished_count(ctx)}).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if arg1 == "on" || arg1 == "off" {
+        let mode = arg1 == "on"
+        if toks.len() >= 3u64 {
+            let target_name = toks[2]
+            let is_self = to_lower_ascii(target_name) == to_lower_ascii(ctx.actor_name)
+            let hint = if is_self { ctx.actor_id } else { 0u64 }
+            return handle_toggle_command(mut ctx, target_name, hint, .Some(mode))
+        }
+        return handle_toggle_command(mut ctx, ctx.actor_name, ctx.actor_id, .Some(mode))
+    }
+
+    // /vanish <target>
+    let target_name = toks[1]
+    let is_self = to_lower_ascii(target_name) == to_lower_ascii(ctx.actor_name)
+    let hint = if is_self { ctx.actor_id } else { 0u64 }
+    handle_toggle_command(mut ctx, target_name, hint, .None)
+}
